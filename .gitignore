@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Spark / local runs
+spark-warehouse/
+derby.log
+metastore_db/
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store

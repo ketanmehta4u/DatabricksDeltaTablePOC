@@ -1,0 +1,126 @@
+"""POC: read & write a Delta Lake table locally (no Databricks, no cloud).
+
+Stack: PySpark 3.5.3 + delta-spark 3.2.1, on Java 8, with Hadoop/winutils on Windows.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+# Make sure HADOOP_HOME / winutils are visible to Spark on Windows.
+os.environ.setdefault("HADOOP_HOME", r"C:\hadoop")
+os.environ["PATH"] = os.environ["HADOOP_HOME"] + r"\bin;" + os.environ.get("PATH", "")
+
+# Python 3.9 on Windows: force PySpark to use the same interpreter we're in.
+os.environ["PYSPARK_PYTHON"] = sys.executable
+os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
+
+from delta import configure_spark_with_delta_pip
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+TABLE_DIR = PROJECT_ROOT / "delta_data" / "people"
+# Spark needs a file:/// URI for local paths on Windows.
+TABLE_URI = "file:///" + str(TABLE_DIR).replace("\\", "/")
+
+
+def build_spark() -> SparkSession:
+    builder = (
+        SparkSession.builder.appName("delta-poc")
+        .master("local[*]")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config(
+            "spark.sql.catalog.spark_catalog",
+            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        )
+        # Quiet down the noisy local-mode UI/network warnings.
+        .config("spark.ui.showConsoleProgress", "false")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.driver.host", "127.0.0.1")
+    )
+    spark = configure_spark_with_delta_pip(builder).getOrCreate()
+    _silence_windows_shutdown_noise(spark)
+    return spark
+
+
+def _silence_windows_shutdown_noise(spark: SparkSession) -> None:
+    """Suppress harmless 'Failed to delete' shutdown-hook spam on Windows.
+
+    Spark on Windows can't delete temp JARs that the JVM still holds open
+    (no equivalent of POSIX unlink-while-open), so its ShutdownHookManager
+    logs a noisy stack trace at process exit. The data is already committed.
+    """
+    log4j2 = spark._jvm.org.apache.logging.log4j
+    configurator = spark._jvm.org.apache.logging.log4j.core.config.Configurator
+    for name in ("org.apache.spark.util.ShutdownHookManager", "org.apache.spark.SparkEnv"):
+        configurator.setLevel(name, log4j2.Level.OFF)
+
+
+def write_sample_table(spark: SparkSession) -> None:
+    print(f"\n[write] creating Delta table at {TABLE_URI}")
+    df = spark.createDataFrame(
+        [
+            (1, "Alice", "Engineering", 95000),
+            (2, "Bob", "Engineering", 87000),
+            (3, "Carol", "Sales", 78000),
+            (4, "Dan", "Sales", 72000),
+            (5, "Eve", "Marketing", 81000),
+        ],
+        ["id", "name", "dept", "salary"],
+    )
+    df.write.format("delta").mode("overwrite").save(TABLE_URI)
+    print("[write] done")
+
+
+def read_table(spark: SparkSession) -> None:
+    print(f"\n[read] reading Delta table from {TABLE_URI}")
+    df = spark.read.format("delta").load(TABLE_URI)
+    df.show(truncate=False)
+    print(f"[read] row count: {df.count()}")
+
+    print("\n[read] aggregation: avg salary by dept")
+    df.groupBy("dept").agg(F.round(F.avg("salary"), 0).alias("avg_salary")).show()
+
+
+def demo_delta_features(spark: SparkSession) -> None:
+    """Show two things Parquet can't do: ACID update + table history."""
+    from delta.tables import DeltaTable
+
+    print("\n[delta] giving everyone in Sales a 10% raise (ACID UPDATE)")
+    dt = DeltaTable.forPath(spark, TABLE_URI)
+    dt.update(
+        condition=F.expr("dept = 'Sales'"),
+        set={"salary": F.expr("CAST(salary * 1.10 AS INT)")},
+    )
+    spark.read.format("delta").load(TABLE_URI).orderBy("id").show()
+
+    print("[delta] transaction history (each commit is a version):")
+    dt.history().select("version", "timestamp", "operation", "operationMetrics").show(
+        truncate=False
+    )
+
+    print("[delta] time travel: reading version 0 (before the raise)")
+    (
+        spark.read.format("delta")
+        .option("versionAsOf", 0)
+        .load(TABLE_URI)
+        .orderBy("id")
+        .show()
+    )
+
+
+def main() -> None:
+    spark = build_spark()
+    spark.sparkContext.setLogLevel("WARN")
+    try:
+        write_sample_table(spark)
+        read_table(spark)
+        demo_delta_features(spark)
+        print("\n[ok] POC finished — you read a Delta table without Databricks.")
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
